@@ -27,12 +27,11 @@ Usage
 
 import pandas as pd
 import geopandas as gpd
-from datetime import datetime, timedelta
+from datetime import datetime, time, timedelta
 from pathlib import Path
 from typing import Union
 from tmc_summarizer.data_model import TMC_File, geocode_tmc
 from tmc_summarizer.helpers import zip_files
-import statistics
 
 
 def files_to_process(folder: Path) -> list:
@@ -125,6 +124,66 @@ def network_peak_hour_factor(df_peak: pd.DataFrame):
     peak_hour_factor = (hourlymax) / (4 * fifteen_min_peak_max)
     return round(peak_hour_factor, 2)
 
+
+def network_vehicle_total_series(tmcs: list) -> pd.Series:
+    """
+    Sum vehicle volumes across every TMC for each 15-minute interval. 
+    Pedestrian / bike crosswalk volumes are excluded
+    """
+    frames = []
+    for tmc in tmcs:
+        xwalk_cols = [c for c in tmc.df_total.columns if "Xwalk Xings" in c]
+        vehicle_total = tmc.df_total["total_15_min"] - tmc.df_total[
+            xwalk_cols
+        ].sum(axis=1)
+        vehicle_total.index = tmc.df_total.index.time
+        frames.append(vehicle_total)
+
+    network_total = pd.concat(frames)
+    return network_total.groupby(level=0).sum().sort_index()
+
+
+def network_peak_format(
+    network_series: pd.Series, start: time, end: time = None
+) -> list:
+    """Find the network's highest-volume hour within a time period.
+    """
+
+    grid = pd.date_range(
+        "2000-01-01", periods=96, freq="15min"
+    ).time
+    mask = grid >= start
+    if end is not None:
+        mask &= grid < end
+
+    period_totals = network_series.reindex(grid[mask])
+    hourly_totals = period_totals.rolling(window=4, min_periods=4).sum()
+
+    if hourly_totals.dropna().empty:
+        raise ValueError(
+            f"Not enough consecutive 15-minute intervals to find a network "
+            f"peak hour between {start} and {end or 'the end of the data'}"
+        )
+
+    last_interval = hourly_totals.idxmax()
+    peak_start_time = datetime(
+        2023, 1, 1, last_interval.hour, last_interval.minute
+    ) - timedelta(minutes=45)
+    peak_end_time = peak_start_time + timedelta(hours=1)
+
+    peak_hr_seconds = (peak_start_time.hour * 60 + peak_start_time.minute) * 60
+    end_seconds = peak_hr_seconds + 3600  # seconds
+    network_peak_hour = str(timedelta(seconds=peak_hr_seconds))
+    network_end = str(timedelta(seconds=end_seconds))
+
+    return [
+        network_peak_hour,
+        network_end,
+        peak_start_time,
+        peak_end_time,
+    ]
+
+
 def write_summary_file(
     input_folder: Union[Path, str],
     output_folder: Union[Path, str] = None,
@@ -160,16 +219,6 @@ def write_summary_file(
     metadata = []
     detailed_data = []
 
-    # these two lists exist to add the peak hours, in seconds, so they can be averaged for the network later
-    am_peak_hour_list = []
-    midday_peak_hour_list = []
-    pm_peak_hour_list = []
-
-    # created specifically to grab the actual datetime data for later use in the get_network_peak_hour function
-    am_peak_hour_times = []
-    midday_peak_hour_times = []
-    pm_peak_hour_times = []
-
     input_folder = Path(input_folder)
 
     # Use the specified output folder
@@ -201,22 +250,6 @@ def write_summary_file(
         # -> (am_total, am_heavy_pct, pm_total, pm_heavy_pct)
 
         for timeperiod in ["am", "midday", "pm"]:
-            print(tmc.df_meta)
-            meta_data_peak = list(tmc.df_meta.loc[:, f"{timeperiod}_peak_raw"])
-            time = meta_data_peak[0][0].to_pydatetime()
-            seconds = (time.hour * 60 + time.minute) * 60 + time.second
-            if timeperiod == "am":
-                am_peak_hour_list.append(seconds)
-                am_peak_hour_times.append(time)
-            elif timeperiod == "midday":
-                midday_peak_hour_list.append(seconds)
-                midday_peak_hour_times.append(time)
-            elif timeperiod == "pm":
-                pm_peak_hour_list.append(seconds)
-                pm_peak_hour_times.append(time)
-            else:
-                print("Not a valid time period")
-
             for dtype in ["total", "heavy_pct"]:
                 identifier = f"{timeperiod}_{dtype}"
 
@@ -246,48 +279,26 @@ def write_summary_file(
     df_detail["location_id"] = df_detail["location_id"].astype(int)
     df_detail = df_detail.sort_values("location_id", ascending=True)
 
-    def network_peak_format(peak_list: list):
-        """Returns peak hour information for different time periods"""
-        median = statistics.median(peak_list)
-        rounded_median = int(median / 900) * 900
-        if median % 900 >= 450:
-            rounded_median += 900
-        else:
-            pass
+    # Sum the whole network's volumes, then find each period's highest-volume hour
+    network_series = network_vehicle_total_series(all_tmcs)
 
-        peak_hr_seconds = rounded_median
-        end = peak_hr_seconds + 3600  # seconds
-        network_peak_hour = str(timedelta(seconds=peak_hr_seconds))  # time delta
-        hour = int(network_peak_hour.split(":")[0])
-        minute = int(network_peak_hour.split(":")[1])
-        network_end = str(timedelta(seconds=end))  # time delta
-        # arbitrary date, doesn't matter, but times do
-        peak_time = datetime(2023, 1, 1, hour, minute)
-        # time(actual clockface time)
-        network_peak_start_time = peak_time
-        network_peak_end_time = network_peak_start_time + timedelta(
-            hours=1
-        )  # time (actual clockface time)
-        return [
-            network_peak_hour,
-            network_end,
-            network_peak_start_time,
-            network_peak_end_time,
-        ]
-
-    am_network = network_peak_format(am_peak_hour_list)
+    am_network = network_peak_format(
+        network_series, network_series.index.min(), time(12, 0)
+    )
     am_network_peak_hour = am_network[0]
     am_network_end = am_network[1]
     am_network_peak_start_time = am_network[2]
     am_network_peak_end_time = am_network[3]
 
-    midday_network = network_peak_format(midday_peak_hour_list)
+    midday_network = network_peak_format(
+        network_series, time(10, 45), time(15, 0)
+    )
     midday_network_peak_hour = midday_network[0]
     midday_network_end = midday_network[1]
     midday_network_peak_start_time = midday_network[2]
     midday_network_peak_end_time = midday_network[3]
 
-    pm_network = network_peak_format(pm_peak_hour_list)
+    pm_network = network_peak_format(network_series, time(12, 0))
     pm_network_peak_hour = pm_network[0]
     pm_network_end = pm_network[1]
     pm_network_peak_start_time = pm_network[2]
